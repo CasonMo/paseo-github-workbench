@@ -59,7 +59,7 @@ export default function contribute(server: PluginServerContext) {
     ...target, ...await fetchDetail(target.repo, target.kind, target.number, target.identity),
   }));
 
-  // Plugin-side GitHub writes stay disabled; the agent comments with its own gh CLI after approval in the session.
+  // Public comments are the only plugin-side write: own repositories only, after the user confirms in the dialog.
   server.handle(itemComment, async ({ repo, kind, number, body, identity }) => {
     if (!writeEnabled || repo.split("/")[0].toLowerCase() !== identity.viewer) throw new Error("WRITE_BLOCKED");
     await currentIdentity(identity);

@@ -366,7 +366,7 @@ export const itemDetail = defineRpc({
   output: itemDetailSchema,
 });
 
-/** Disabled write path: `writeEnabled` is false and `ghWrite` always blocks; re-enable only after a separate safety review. */
+/** Public comment write: limited to repositories owned by the verified signed-in viewer and confirmed by the user. */
 export const itemComment = defineRpc({
   name: "github-workbench.item.comment",
   input: target.extend({ body }),

@@ -155,14 +155,29 @@ test("board caches complete searches only, per viewer, and verifies cached reads
   assert.deepEqual(await api.readBoard({ ...identity, viewer: "other" }, "pr", "open", false), []);
 });
 
-test("no write subprocess even with matching identity; errors are fixed", async () => {
+test("writes stay limited to validated comments on the configured host", async () => {
   mock();
-  assert.equal(writeEnabled, false);
-  await assert.rejects(api.postComment(repo, "pr", 1, "Example", identity), WriteBlocked);
+  assert.equal(writeEnabled, true);
+  await assert.rejects(api.postComment(repo, "pr", 1, "Example", { ...identity, host: "ghe.example.com" }), WriteBlocked);
+  await assert.rejects(api.postComment("owner/..", "pr", 1, "Example", identity), WriteBlocked);
   await assert.rejects(api.cloneRepo(repo, "--help"), WriteBlocked);
   await assert.rejects(api.listLabels("owner/..", identity));
   assert.equal(calls.length, 0);
   mock(new Error("private"), "private not JSON");
   assert.doesNotMatch((await api.authStatus()).message, /private/);
   await assert.rejects(api.listCollaborators(repo, identity), error => !error.message.includes("private"));
+});
+
+test("a comment posts only after verifying the matching viewer and host", async () => {
+  mock(response({}), "posted");
+  assert.equal(await api.postComment(repo, "issue", 1, "Example reply", identity), "posted");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].file, "gh");
+  assert.ok(calls[0].args.includes("graphql"));
+  assert.deepEqual(calls[1].args.slice(0, 3), ["issue", "comment", "1"]);
+  assert.ok(calls[1].args.includes("--repo") && calls[1].args.includes("github.com/owner/name"));
+  assert.ok(calls[1].args.includes("--body") && calls[1].args.includes("Example reply"));
+  mock(response({}, "other"));
+  await assert.rejects(api.postComment(repo, "pr", 1, "Example", identity), WriteBlocked);
+  assert.equal(calls.length, 1);
 });

@@ -76,7 +76,7 @@ export function RunHistory({ ui, runs, latest }: {
   ui: Ui; runs: RunRecord[]; latest?: RunRecord;
 }) {
   const { t } = useI18n();
-  const { refresh, writeEnabled, identity, state } = useAccount();
+  const { refresh, identity, state } = useAccount();
   const toast = useToast();
   const act = useRpc(runAction);
   const mutation = useMutation({
@@ -96,7 +96,7 @@ export function RunHistory({ ui, runs, latest }: {
     const complete = current && canComplete(run);
     const unverified = run.status === "running" && run.resultPending;
     const action = (name: RpcInput<typeof runAction>["action"], label: string, icon: string) => (
-      <ConfirmBtn ui={ui} label={label} icon={icon} tone={name === "complete" && !writeEnabled ? "primary" : "ghost"}
+      <ConfirmBtn ui={ui} label={label} icon={icon} tone={name === "complete" ? "primary" : "ghost"}
         message={t(`confirm.${name}`, { target, sha: run.headSha.slice(0, 10) || t("runs.verifyHead") })}
         disabled={mutation.isPending} onPress={() => mutation.mutate({ runId: run.id, action: name, identity })} />
     );

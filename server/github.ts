@@ -228,5 +228,6 @@ export async function postComment(
 ): Promise<string> {
   checkWrite(repo, number, identity);
   if (kind !== "pr" && kind !== "issue") throw new WriteBlocked();
+  await currentIdentity(identity);
   return ghWrite(identity, [kind, "comment", String(number), "--repo", `${identity.host}/${repo}`, "--body", body]);
 }

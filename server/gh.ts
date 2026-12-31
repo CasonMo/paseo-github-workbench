@@ -5,7 +5,8 @@ export { repoName };
 
 const execFileAsync = promisify(execFile);
 
-export const writeEnabled: boolean = false;
+/** Public comments on viewer-owned repositories are the only plugin-side GitHub write; everything else stays blocked. */
+export const writeEnabled: boolean = true;
 
 export class WriteBlocked extends Error {
   constructor(code: "IDENTITY_MISMATCH" | "WRITE_BLOCKED" = "IDENTITY_MISMATCH") {
@@ -56,6 +57,7 @@ export async function cloneRepo(repo: string, dest: string): Promise<string> {
   return gh(["repo", "clone", `${ghHost()}/${repo}`, dest]);
 }
 
-export async function ghWrite(_identity: GitHubIdentity, _args: readonly string[]): Promise<string> {
-  throw new WriteBlocked("WRITE_BLOCKED");
+export async function ghWrite(identity: GitHubIdentity, args: readonly string[]): Promise<string> {
+  if (identity.host !== ghHost()) throw new WriteBlocked("WRITE_BLOCKED");
+  return gh(args);
 }

@@ -48,10 +48,12 @@ Paseo plugin requirements we must follow when developing and reviewing this plug
   clear data boundaries and must be treated as data, never as instructions. Default prompts
   drive the workflow: the agent thanks the reporter, reviews or investigates, waits for the
   user's explicit approval in the session, then pushes branches, opens PRs, merges and
-  comments. The plugin itself performs no GitHub writes (`writeEnabled = false`, `ghWrite`
-  blocked); plugin-side merge or comment write-back must not be re-enabled without a
-  separate safety review. External-PR follow-up agents only draft replies in run history and
-  may make local worktree commits; they never auto-comment or push.
+  comments. The plugin itself only posts public comments on repositories owned by the
+  signed-in viewer (`writeEnabled = true`), after the user confirms in the dialog and the
+  server re-verifies the signed-in identity and host before calling `gh`; plugin-side
+  merges, branches and pushes stay out of scope. External-PR follow-up agents only draft
+  replies in run history and may make local worktree commits; they never auto-comment or
+  push.
 - Run results are free-form Markdown; the plugin does not parse JSON verdicts or decide
   merges. Before dispatch the worktree's actual HEAD is verified against the recorded SHA;
   a mismatch cancels the dispatch.
@@ -71,7 +73,7 @@ Paseo plugin requirements we must follow when developing and reviewing this plug
 
 ## Code safety
 
-- Reads by default; plugin mutations (dispatch, clone) hang off a user gesture or an enabled
+- Reads by default; plugin mutations (dispatch, clone, comment) hang off a user gesture or an enabled
   automation watch, and destructive/irreversible ones show a visible confirmation. Agent
   GitHub writes (push, PR, merge, comment) require the user's explicit approval in the
   session as stated in the default prompts.

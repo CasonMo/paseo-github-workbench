@@ -17,7 +17,7 @@ import { RunHistory, RunStatus } from "./RunHistory";
 import { SessionPanel } from "./SessionPanel";
 import { Avatar, Btn, Card, Chips, ConfirmBtn, Divider, ErrorNote, Field, IconBtn, LoadingRow, Tag, relTime, type Ui } from "./ui";
 
-type Tab = "chat" | "details" | "discussion" | "runs";
+type Tab = "chat" | "details" | "runs";
 
 function failed(check: { conclusion: string; status: string }) {
   return ["failure", "timed_out", "error", "action_required", "startup_failure"].includes((check.conclusion || check.status).toLowerCase());
@@ -55,9 +55,9 @@ export function ItemDetail({ ui, hotkeys, item, latest, external, onBack }: {
   const active = sessions.data?.[0];
   const permission = latest?.needsPermission || active?.needsPermission;
   const tab = chosen ?? (latest?.agentId || latest?.sessionId || active ? "chat" : "details");
-  const tabKeys: Tab[] = ["chat", "details", "discussion", "runs"];
+  const tabKeys: Tab[] = ["chat", "details", "runs"];
   useHotkeys(hotkeys && !ui.compact, event => {
-    const index = "1234".indexOf(event.key);
+    const index = "123".indexOf(event.key);
     if (index < 0) return;
     event.preventDefault();
     setChosen(tabKeys[index]);
@@ -70,7 +70,7 @@ export function ItemDetail({ ui, hotkeys, item, latest, external, onBack }: {
       if (!matchesIdentity(identity, result.identity) || itemKey(result) !== key) throw new Error("IDENTITY_MISMATCH");
       return result;
     },
-    enabled: tab === "details" || tab === "discussion", retry: false, gcTime: 0,
+    enabled: tab === "details", retry: false, gcTime: 0,
   });
   const mismatch = [sessions.error, query.error].some(error => errorKey(error) === "error.IDENTITY_MISMATCH");
   useEffect(() => {
@@ -143,7 +143,6 @@ export function ItemDetail({ ui, hotkeys, item, latest, external, onBack }: {
         <Chips ui={ui} variant="tab" value={tab} onChange={setChosen} options={[
           { value: "chat", label: t(permission ? "runs.permission" : "tab.chat"), icon: "Bot" },
           { value: "details", label: t(kind === "pr" ? "tab.pr" : "tab.issue"), icon: "FileText" },
-          { value: "discussion", label: t(ui.compact ? "tab.public" : "tab.discussion"), icon: "MessageSquare" },
           { value: "runs", label: t("tab.runs"), icon: "Activity" },
         ]} />
       </ScrollView>
@@ -164,34 +163,7 @@ export function ItemDetail({ ui, hotkeys, item, latest, external, onBack }: {
             {tab === "runs" ? (
               <RunHistory ui={ui} runs={runs} latest={closed ? undefined : latest} />
             ) : query.isError ? <ErrorNote ui={ui} message={errorText(query.error, "detail.readError")} onRetry={() => void query.refetch()} />
-              : !data ? <LoadingRow ui={ui} /> : tab === "discussion" ? (
-                <>
-                  <Text style={ui.s.h2}>{t("detail.activity", { n: data.comments.length })}</Text>
-                  {!data.comments.length ? <Card ui={ui}><Text style={ui.s.muted}>{t("detail.noComments")}</Text></Card> : null}
-                  {data.comments.map((entry, index) => (
-                    <Card key={index} ui={ui} style={ui.s.gap8}>
-                      <View style={[ui.s.row, ui.s.gap8]}>
-                        <Avatar ui={ui} name={entry.author} size={22} />
-                        <Text numberOfLines={1} style={[ui.s.label, ui.s.grow]}>{entry.author}</Text>
-                        <Text style={ui.s.tiny}>{relTime(entry.createdAt)}</Text>
-                      </View>
-                      <MarkdownContent>{entry.body}</MarkdownContent>
-                    </Card>
-                  ))}
-                  {/* writeEnabled is false: plugin-side public comments stay disabled; the agent posts via gh after approval. */}
-                  {!draftOnly && writeEnabled ? (
-                    <Card ui={ui} style={ui.s.gap12}>
-                      <Field ui={ui} label={t("detail.commentTitle")} multiline maxLength={65536} value={comment} placeholder={t("detail.commentPlaceholder")}
-                        onChangeText={value => { if (!postMutation.isPending) { setComment(value); writeDraft(commentKey, value); } }} />
-                      <View style={ui.s.row}>
-                        <ConfirmBtn ui={ui} label={t("detail.publish")} icon="Globe" tone="primary" busy={postMutation.isPending}
-                          message={t("confirm.publish", { target: name, body: comment.trim() })} disabled={!comment.trim() || comment.length > 65536}
-                          onPress={() => postMutation.mutate()} />
-                      </View>
-                    </Card>
-                  ) : null}
-                </>
-              ) : (
+              : !data ? <LoadingRow ui={ui} /> : (
                 <>
                   <Card ui={ui} style={ui.s.gap12}>
                     <View style={[ui.s.row, ui.s.gap6, { flexWrap: "wrap" }]}>
@@ -237,6 +209,29 @@ export function ItemDetail({ ui, hotkeys, item, latest, external, onBack }: {
                     <Text style={ui.s.h3}>{t("detail.description")}</Text>
                     <MarkdownContent>{data.body || t("detail.noBody")}</MarkdownContent>
                   </Card>
+                  <Text style={ui.s.h2}>{t("detail.activity", { n: data.comments.length })}</Text>
+                  {!data.comments.length ? <Card ui={ui}><Text style={ui.s.muted}>{t("detail.noComments")}</Text></Card> : null}
+                  {data.comments.map((entry, index) => (
+                    <Card key={index} ui={ui} style={ui.s.gap8}>
+                      <View style={[ui.s.row, ui.s.gap8]}>
+                        <Avatar ui={ui} name={entry.author} size={22} />
+                        <Text numberOfLines={1} style={[ui.s.label, ui.s.grow]}>{entry.author}</Text>
+                        <Text style={ui.s.tiny}>{relTime(entry.createdAt)}</Text>
+                      </View>
+                      <MarkdownContent>{entry.body}</MarkdownContent>
+                    </Card>
+                  ))}
+                  {!draftOnly && writeEnabled ? (
+                    <Card ui={ui} style={ui.s.gap12}>
+                      <Field ui={ui} label={t("detail.commentTitle")} hint={t("detail.commentHint")} multiline maxLength={65536} value={comment} placeholder={t("detail.commentPlaceholder")}
+                        onChangeText={value => { if (!postMutation.isPending) { setComment(value); writeDraft(commentKey, value); } }} />
+                      <View style={ui.s.row}>
+                        <ConfirmBtn ui={ui} label={t("detail.publish")} icon="Globe" tone="primary" busy={postMutation.isPending}
+                          message={t("confirm.publish", { target: name, body: comment.trim() })} disabled={!comment.trim() || comment.length > 65536}
+                          onPress={() => postMutation.mutate()} />
+                      </View>
+                    </Card>
+                  ) : null}
                 </>
               )}
           </View>
