@@ -1,12 +1,13 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   ALL_REPOS,
   externalPrSave,
   externalPrSchema,
+  pollNow,
   ghCollaboratorsList,
   ghLabelsList,
   ghReposList,
@@ -17,44 +18,49 @@ import {
   type RepoConfig,
   type WorkbenchState,
 } from "../shared/contracts";
-import { AgentFields } from "./AgentFields";
-import { Btn, Card, Chips, Divider, Field, Select, Toggle, type Ui } from "./ui";
-import { useI18n } from "./i18n";
-
-const STATE_KEY = ["paseo-github-workbench", "state"];
+import { AgentSettingsSection } from "./AgentFields";
+import { Btn, Card, Chips, ConfirmBtn, Divider, ErrorNote, Field, Select, Toggle, type Ui } from "./ui";
+import { errorText, useI18n } from "./i18n";
+import { useAccount } from "./account";
 
 function RepoPicker({ ui, value, onChange }: { ui: Ui; value: string; onChange: (v: string) => void }) {
   const { t } = useI18n();
+  const { state, scope, identity } = useAccount();
   const list = useRpc(ghReposList);
-  const query = useQuery({ queryKey: ["paseo-github-workbench", "gh-repos"], queryFn: () => list({}) });
-  const options = [
-    { value: ALL_REPOS, label: t("common.allReposLong"), icon: "FolderGit2" },
-    ...(query.data?.repos ?? []).map((r) => ({ value: r, label: r })),
-  ];
+  const query = useQuery({ queryKey: [...scope, "gh-repos"], queryFn: () => list({ identity }) });
+  if (query.isError) return <ErrorNote ui={ui} message={errorText(query.error, "auto.repoError")} onRetry={() => void query.refetch()} />;
+  const options = (query.data?.repos ?? [])
+    .filter(repo => !state.repos.some(entry => entry.repo.toLowerCase() === repo.toLowerCase()))
+    .map(repo => ({ value: repo, label: repo }));
   return <Select ui={ui} value={value} options={options} onChange={onChange} placeholder={t("common.selectRepo")} />;
 }
 
 function LabelPicker({ ui, repo, value, onChange }: { ui: Ui; repo: string; value: string; onChange: (v: string) => void }) {
   const { t } = useI18n();
+  const { scope, identity } = useAccount();
   const list = useRpc(ghLabelsList);
   const query = useQuery({
-    queryKey: ["paseo-github-workbench", "gh-labels", repo],
-    queryFn: () => list({ repo }),
+    queryKey: [...scope, "gh-labels", repo],
+    queryFn: () => list({ repo, identity }),
     enabled: repo.includes("/"),
   });
   const options = [
     { value: "", label: t("common.allIssues") },
     ...(query.data?.labels ?? []).map((l) => ({ value: l, label: l })),
   ];
+  if (repo === ALL_REPOS || !query.data?.labels.length) {
+    return <Field ui={ui} value={value} onChangeText={onChange} placeholder={t("common.allIssues")} />;
+  }
   return <Select ui={ui} value={value} options={options} onChange={onChange} placeholder={t("common.selectLabel")} />;
 }
 
 function AuthorsField({ ui, repo, value, onChange }: { ui: Ui; repo: string; value: string; onChange: (v: string) => void }) {
   const { t } = useI18n();
+  const { scope, identity } = useAccount();
   const list = useRpc(ghCollaboratorsList);
   const query = useQuery({
-    queryKey: ["paseo-github-workbench", "gh-collaborators", repo],
-    queryFn: () => list({ repo }),
+    queryKey: [...scope, "gh-collaborators", repo],
+    queryFn: () => list({ repo, identity }),
     enabled: repo.includes("/"),
   });
   const selected = value.split(",").map((s) => s.trim()).filter(Boolean);
@@ -83,88 +89,97 @@ function PipelineEditor({ ui, title, repo, value, onChange, children }: {
   ui: Ui;
   title: string;
   repo: string;
-  value: { enabled: boolean; agent: AgentSettings; prompt: string; authors: string; commentTemplate: string; followUpPrompt: string };
+  value: { enabled: boolean; agent: AgentSettings; prompt: string; authors: string; followUpPrompt: string };
   onChange: (patch: Partial<RepoConfig["prReview"] & RepoConfig["issueHandle"]>) => void;
   children?: React.ReactNode;
 }) {
   const { t } = useI18n();
   return (
-    <Card ui={ui}>
-      <View style={ui.s.gap12}>
-        <Toggle ui={ui} label={title} value={value.enabled} onChange={(v) => onChange({ enabled: v })} />
-        {value.enabled ? (
-          <View style={ui.s.gap12}>
-            <Field ui={ui} label={t("auto.promptTemplate")} hint={t("auto.promptHint")} value={value.prompt} onChangeText={(v) => onChange({ prompt: v })} multiline />
-            <AgentFields ui={ui} value={value.agent} onChange={(agent) => onChange({ agent })} />
-            <View style={ui.s.gap6}>
-              <Text style={ui.s.label}>{t("auto.authors")}</Text>
-              <AuthorsField ui={ui} repo={repo} value={value.authors} onChange={(v) => onChange({ authors: v })} />
-            </View>
-            {children}
-            <Field ui={ui} label={t("auto.followUpPrompt")} hint={t("auto.followUpHint")} value={value.followUpPrompt} onChangeText={(v) => onChange({ followUpPrompt: v })} multiline />
-            <Field ui={ui} label={t("auto.commentTemplate")} hint={t("auto.commentHint")} value={value.commentTemplate} onChangeText={(v) => onChange({ commentTemplate: v })} multiline />
+    <View style={ui.s.gap12}>
+      <Divider ui={ui} />
+      <Toggle ui={ui} label={title} value={value.enabled} onChange={(v) => onChange({ enabled: v })} />
+      {value.enabled ? (
+        <View style={ui.s.gap12}>
+          <Field ui={ui} label={t("auto.promptTemplate")} hint={t("auto.promptHint")} value={value.prompt} onChangeText={(v) => onChange({ prompt: v })} multiline />
+          <AgentSettingsSection ui={ui} value={value.agent} onChange={(agent) => onChange({ agent })} />
+          <View style={ui.s.gap6}>
+            <Text style={ui.s.label}>{t("auto.authors")}</Text>
+            <AuthorsField ui={ui} repo={repo} value={value.authors} onChange={(v) => onChange({ authors: v })} />
           </View>
-        ) : null}
-      </View>
-    </Card>
+          {children}
+          <Field ui={ui} label={t("auto.followUpPrompt")} hint={t("auto.followUpHint")} value={value.followUpPrompt} onChangeText={(v) => onChange({ followUpPrompt: v })} multiline />
+        </View>
+      ) : null}
+    </View>
   );
 }
 
 function RepoEditor({ ui, repo }: { ui: Ui; repo: RepoConfig }) {
   const { t } = useI18n();
   const toast = useToast();
-  const queryClient = useQueryClient();
+  const { refresh, identity } = useAccount();
   const [draft, setDraft] = useState<RepoConfig>(repo);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(repo.repo === ALL_REPOS);
   const save = useRpc(repoSave);
   const remove = useRpc(repoRemove);
-  const invalidate = () => void queryClient.invalidateQueries({ queryKey: STATE_KEY });
+  const valid = repoSchema.safeParse(draft).success;
+  const name = repo.repo === ALL_REPOS ? t("auto.global") : repo.repo;
   const saveMutation = useMutation({
-    mutationFn: () => save(draft),
-    onSuccess: () => { toast.show(t("common.saved")); invalidate(); },
-    onError: (e) => toast.show(e instanceof Error ? e.message : String(e)),
+    mutationFn: () => save({ ...draft, identity }),
+    onSuccess: () => { toast.show(t("common.saved")); refresh(); },
+    onError: error => toast.error(errorText(error, "auto.saveError")),
   });
   const removeMutation = useMutation({
-    mutationFn: () => remove({ repo: repo.repo }),
-    onSuccess: () => { toast.show(t("common.deleted")); invalidate(); },
-    onError: (e) => toast.show(e instanceof Error ? e.message : String(e)),
+    mutationFn: () => remove({ repo: repo.repo, identity }),
+    onSuccess: () => { toast.show(t("common.deleted")); refresh(); },
+    onError: error => toast.error(errorText(error, "auto.saveError")),
   });
 
   const patchPr = (patch: Partial<RepoConfig["prReview"]>) => setDraft((d) => ({ ...d, prReview: { ...d.prReview, ...patch } }));
   const patchIssue = (patch: Partial<RepoConfig["issueHandle"]>) => setDraft((d) => ({ ...d, issueHandle: { ...d.issueHandle, ...patch } }));
+  const pollOption = (minutes: number, group: string) => ({ value: String(minutes), label: t("common.minutes", { n: minutes }), group });
+  const pollOptions = [
+    ...[5, 15, 60].map((n) => pollOption(n, t("auto.pollCommon"))),
+    ...[1, 30].map((n) => pollOption(n, t("auto.pollMore"))),
+    ...([1, 5, 15, 30, 60].includes(draft.pollMinutes) ? [] : [pollOption(draft.pollMinutes, t("auto.pollMore"))]),
+  ];
 
   return (
     <Card ui={ui} padded={false}>
       <View style={[ui.s.row, { justifyContent: "space-between", padding: ui.compact ? 12 : 16, gap: 8, flexWrap: "wrap" }]}>
-        <Pressable accessibilityRole="button" onPress={() => setExpanded(!expanded)} style={{ flex: 1 }}>
-          <Text style={ui.s.h2}>{repo.repo === ALL_REPOS ? t("common.allRepos") : repo.repo}</Text>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(!expanded)}
+          style={({ pressed }) => [{ flex: 1, minHeight: ui.compact ? 44 : 0, justifyContent: "center", borderRadius: 8 }, pressed && ui.s.pressed]}>
+          <Text style={ui.s.h2}>{name} · {t(repo.enabled ? "common.on" : "common.off")}</Text>
           <Text style={ui.s.tiny}>{t("auto.everyMinutes", { n: repo.pollMinutes })} · {t("auto.prSummary", { pr: repo.prReview.enabled ? t("common.on") : t("common.off"), issue: repo.issueHandle.enabled ? t("common.on") : t("common.off") })}</Text>
         </Pressable>
-        <Toggle ui={ui} label={t("common.enable")} value={draft.enabled} onChange={(v) => setDraft((d) => ({ ...d, enabled: v }))} />
+        <Btn ui={ui} icon={expanded ? "ChevronUp" : "ChevronDown"} label={t(expanded ? "auto.collapse" : "auto.edit")} onPress={() => setExpanded(!expanded)} />
       </View>
       {expanded ? (
         <View style={{ paddingHorizontal: ui.compact ? 12 : 16, paddingBottom: 16, gap: 12 }}>
           <Divider ui={ui} />
-          <View style={ui.s.gap6}>
-            <Text style={ui.s.label}>{t("auto.pollInterval")}</Text>
-            <Chips ui={ui} value={String(draft.pollMinutes)} onChange={(v) => setDraft((d) => ({ ...d, pollMinutes: Number(v) }))} options={[1, 5, 15, 30, 60].map((m) => ({ value: String(m), label: t("common.minutes", { n: m }) }))} />
+          <Toggle ui={ui} label={t("common.enable")} value={draft.enabled} onChange={enabled => setDraft(current => ({ ...current, enabled }))} />
+          {!draft.enabled ? <Text style={ui.s.tiny}>{t("auto.ruleOffHint")}</Text> : null}
+          <View pointerEvents={draft.enabled ? "auto" : "none"} accessibilityElementsHidden={!draft.enabled}
+            importantForAccessibility={draft.enabled ? "auto" : "no-hide-descendants"}
+            style={[ui.s.gap12, !draft.enabled && { opacity: 0.55 }]}>
+            <View style={ui.s.gap6}>
+              <Select ui={ui} label={t("auto.pollInterval")} value={String(draft.pollMinutes)}
+                onChange={(v) => setDraft((d) => ({ ...d, pollMinutes: Number(v) }))} options={pollOptions} />
+            </View>
+            <PipelineEditor ui={ui} title={t("auto.prReview")} repo={draft.repo} value={draft.prReview} onChange={patchPr} />
+            <PipelineEditor ui={ui} title={t("auto.issueHandle")} repo={draft.repo} value={draft.issueHandle} onChange={patchIssue}>
+              <View style={ui.s.gap6}>
+                <Text style={ui.s.label}>{t("auto.triggerLabel")}</Text>
+                <LabelPicker ui={ui} repo={draft.repo} value={draft.issueHandle.label} onChange={(v) => patchIssue({ label: v })} />
+              </View>
+            </PipelineEditor>
           </View>
-          <PipelineEditor ui={ui} title={t("auto.prReview")} repo={draft.repo} value={draft.prReview} onChange={patchPr}>
-            <Toggle ui={ui} label={t("auto.autoMerge")} value={draft.prReview.autoMerge} onChange={(v) => patchPr({ autoMerge: v })} />
-            <View style={ui.s.gap6}>
-              <Text style={ui.s.label}>{t("auto.mergeMethod")}</Text>
-              <Chips ui={ui} value={draft.prReview.mergeMethod} onChange={(v) => patchPr({ mergeMethod: v as RepoConfig["prReview"]["mergeMethod"] })} options={[{ value: "merge", label: "merge" }, { value: "squash", label: "squash" }, { value: "rebase", label: "rebase" }]} />
-            </View>
-          </PipelineEditor>
-          <PipelineEditor ui={ui} title={t("auto.issueHandle")} repo={draft.repo} value={draft.issueHandle} onChange={patchIssue}>
-            <View style={ui.s.gap6}>
-              <Text style={ui.s.label}>{t("auto.triggerLabel")}</Text>
-              <LabelPicker ui={ui} repo={draft.repo} value={draft.issueHandle.label} onChange={(v) => patchIssue({ label: v })} />
-            </View>
-          </PipelineEditor>
-          <View style={[ui.s.row, ui.s.gap8]}>
-            <Btn ui={ui} label={t("common.save")} icon="Check" tone="primary" busy={saveMutation.isPending} onPress={() => saveMutation.mutate()} />
-            <Btn ui={ui} label={t("common.delete")} icon="Trash2" tone="danger" busy={removeMutation.isPending} onPress={() => removeMutation.mutate()} />
+          {!valid ? <Text style={[ui.s.tiny, { color: ui.c.danger }]}>{t("auto.invalid")}</Text> : null}
+          <View style={[ui.s.row, ui.s.gap8, { flexWrap: "wrap" }]}>
+            <ConfirmBtn ui={ui} disabled={!valid || removeMutation.isPending}
+              message={t(!draft.enabled ? "confirm.saveOff" : "confirm.save", { target: name })}
+              label={t("common.save")} icon="Check" tone="primary" busy={saveMutation.isPending} onPress={() => saveMutation.mutate()} />
+            <ConfirmBtn ui={ui} disabled={saveMutation.isPending} message={t("confirm.delete", { target: name })} label={t("common.delete")} icon="Trash2" tone="danger" busy={removeMutation.isPending} onPress={() => removeMutation.mutate()} />
           </View>
         </View>
       ) : null}
@@ -172,16 +187,16 @@ function RepoEditor({ ui, repo }: { ui: Ui; repo: RepoConfig }) {
   );
 }
 
-function ExternalPrCard({ ui, value }: { ui: Ui; value?: WorkbenchState["externalPr"] }) {
+function ExternalPrCard({ ui, value }: { ui: Ui; value: WorkbenchState["externalPr"] }) {
   const { t } = useI18n();
   const toast = useToast();
-  const queryClient = useQueryClient();
-  const [draft, setDraft] = useState(value ?? externalPrSchema.parse({}));
+  const { refresh, identity } = useAccount();
+  const [draft, setDraft] = useState(value);
   const save = useRpc(externalPrSave);
   const mutation = useMutation({
-    mutationFn: () => save(draft),
-    onSuccess: () => { toast.show(t("common.saved")); void queryClient.invalidateQueries({ queryKey: STATE_KEY }); },
-    onError: (e) => toast.show(e instanceof Error ? e.message : String(e)),
+    mutationFn: () => save({ ...draft, identity }),
+    onSuccess: () => { toast.show(t("common.saved")); refresh(); },
+    onError: error => toast.error(errorText(error, "auto.saveError")),
   });
   return (
     <Card ui={ui}>
@@ -190,46 +205,78 @@ function ExternalPrCard({ ui, value }: { ui: Ui; value?: WorkbenchState["externa
         <Text style={ui.s.muted}>{t("external.intro")}</Text>
         {draft.enabled ? (
           <View style={ui.s.gap12}>
-            <Field ui={ui} label={t("external.promptLabel")} hint={t("auto.promptHint")} value={draft.prompt} onChangeText={(v) => setDraft((d) => ({ ...d, prompt: v }))} multiline />
-            <AgentFields ui={ui} value={draft.agent} onChange={(agent) => setDraft((d) => ({ ...d, agent }))} />
+            <Field ui={ui} label={t("external.promptLabel")} hint={t("auto.followUpHint")} value={draft.prompt} onChangeText={(v) => setDraft((d) => ({ ...d, prompt: v }))} multiline />
+            <AgentSettingsSection ui={ui} value={draft.agent} onChange={(agent) => setDraft((d) => ({ ...d, agent }))} />
           </View>
         ) : null}
         <View style={[ui.s.row, { justifyContent: "flex-end" }]}>
-          <Btn ui={ui} label={t("common.save")} icon="Check" tone="primary" busy={mutation.isPending} onPress={() => mutation.mutate()} />
+          <ConfirmBtn ui={ui} disabled={!externalPrSchema.safeParse(draft).success} message={t("confirm.save", { target: t("external.title") })} label={t("common.save")} icon="Check" tone="primary" busy={mutation.isPending} onPress={() => mutation.mutate()} />
         </View>
       </View>
     </Card>
   );
 }
 
-export function RepoSettings({ ui, state }: { ui: Ui; state: WorkbenchState | undefined }) {
+export function RepoSettings({ ui }: { ui: Ui }) {
   const { t } = useI18n();
   const toast = useToast();
-  const queryClient = useQueryClient();
+  const { state, refresh, identity, savePrefs } = useAccount();
+  const [section, setSection] = useState<"global" | "repos" | "external">("global");
   const [newRepo, setNewRepo] = useState("");
   const save = useRpc(repoSave);
   const addMutation = useMutation({
-    mutationFn: () => save(repoSchema.parse({ repo: newRepo.trim(), enabled: true, pollMinutes: 5 })),
-    onSuccess: () => { setNewRepo(""); toast.show(t("auto.added")); void queryClient.invalidateQueries({ queryKey: STATE_KEY }); },
-    onError: (e) => toast.show(e instanceof Error ? e.message : String(e)),
+    mutationFn: (repo: string) => save({ ...repoSchema.parse({ repo, enabled: false }), identity }),
+    onSuccess: () => { setNewRepo(""); toast.show(t("auto.added")); refresh(); },
+    onError: error => toast.error(errorText(error, "auto.saveError")),
   });
+  const poll = useRpc(pollNow);
+  const check = useMutation({
+    mutationFn: () => poll({ identity }),
+    onSuccess: () => toast.show(t("auto.checked")),
+    onError: error => toast.error(errorText(error, "auto.checkError")),
+    onSettled: () => refresh("board", "sessions"),
+  });
+  const globalRule = state.repos.find(entry => entry.repo === ALL_REPOS);
+  const repos = state.repos.filter(entry => entry.repo !== ALL_REPOS);
+  const count = state.repos.filter(entry => entry.enabled && (entry.issueHandle.enabled || entry.prReview.enabled)).length
+    + Number(state.externalPr.enabled);
 
   return (
-    <View style={ui.s.gap12}>
-      <Text style={ui.s.muted}>{t("auto.intro")}</Text>
-      <ExternalPrCard ui={ui} value={state?.externalPr} />
-      <Card ui={ui}>
-        <View style={ui.s.gap8}>
-          <Text style={ui.s.h2}>{t("auto.addTitle")}</Text>
-          <RepoPicker ui={ui} value={newRepo} onChange={setNewRepo} />
-          <View style={[ui.s.row, { justifyContent: "flex-end" }]}>
-            <Btn ui={ui} label={t("common.add")} icon="Plus" tone="primary" busy={addMutation.isPending} disabled={!newRepo.trim()} onPress={() => addMutation.mutate()} />
-          </View>
+    <ScrollView style={ui.s.grow} keyboardShouldPersistTaps="handled"
+      contentContainerStyle={{ width: "100%", maxWidth: 880, alignSelf: "center", padding: ui.compact ? 12 : 24, gap: 16 }}>
+      <View style={[ui.s.row, ui.s.gap8, { flexWrap: "wrap" }]}>
+        <View style={{ flexGrow: 1, flexShrink: 1 }}>
+          <Text style={ui.s.h2}>{t("auto.active", { n: count })}</Text>
+          <Text style={ui.s.tiny}>{identity.viewer} · {identity.host}</Text>
         </View>
-      </Card>
-      {(state?.repos ?? []).map((repo) => (
-        <RepoEditor key={repo.repo} ui={ui} repo={repo} />
-      ))}
-    </View>
+        <View style={{ width: 136 }}>
+          <Select ui={ui} value={state.ui.language} onChange={language => savePrefs({ language })}
+            placeholder={t("lang.label")} options={[{ value: "auto", label: t("lang.auto"), icon: "Languages" }, { value: "zh", label: t("lang.zh") }, { value: "en", label: t("lang.en") }]} />
+        </View>
+        <ConfirmBtn ui={ui} label={t("app.pollNow")} message={t("confirm.check")} icon="RefreshCw" busy={check.isPending} onPress={() => check.mutate()} />
+      </View>
+      <Chips ui={ui} value={section} onChange={setSection} options={[
+        { value: "global", label: t("auto.global") },
+        { value: "repos", label: t("auto.repos", { n: repos.length }) },
+        { value: "external", label: t("group.external") },
+      ]} />
+      {section === "external" ? <ExternalPrCard ui={ui} value={state.externalPr} /> : (
+        <>
+          <Text style={ui.s.muted}>{t("auto.intro")}</Text>
+          {section === "global" ? globalRule ? <RepoEditor key={globalRule.repo} ui={ui} repo={globalRule} /> : (
+            <Btn ui={ui} label={t("auto.addGlobal")} icon="Plus" busy={addMutation.isPending} onPress={() => addMutation.mutate(ALL_REPOS)} />
+          ) : (
+            <>
+              <View style={[ui.s.row, ui.s.gap8]}>
+                <View style={ui.s.grow}><RepoPicker ui={ui} value={newRepo} onChange={setNewRepo} /></View>
+                <ConfirmBtn ui={ui} label={t("common.add")} message={t("confirm.add", { target: newRepo })} icon="Plus" tone="primary"
+                  busy={addMutation.isPending} disabled={!newRepo} onPress={() => addMutation.mutate(newRepo)} />
+              </View>
+              {repos.map(repo => <RepoEditor key={repo.repo} ui={ui} repo={repo} />)}
+            </>
+          )}
+        </>
+      )}
+    </ScrollView>
   );
 }

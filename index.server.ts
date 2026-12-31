@@ -1,136 +1,118 @@
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { ALL_REPOS, attentionBadge, boardList, dispatchItem, externalPrSave, ghCollaboratorsList, ghLabelsList, ghReposList, itemComment, itemDetail, itemMerge, pollNow, providerCatalog, repoRemove, repoSave, repoSchema, runAction, stateGet, uiPrefsSave } from "./shared/contracts";
-import { authStatus, fetchDetail, listCollaborators, listLabels, listRepos, mergePullRequest, postComment, searchBoardCached } from "./server/github";
-import { dispatchItem as dispatch, doRunAction, onTurnEnd, tick } from "./server/engine";
-import { readState, updateState } from "./server/store";
-
-const POLL_INTERVAL_MS = 30_000;
-
-type PaseoApi = PluginHandlerContext["paseo"];
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  attentionBadge, boardList, dispatchItem, externalPrSave, ghCollaboratorsList, ghLabelsList, ghReposList,
+  itemComment, itemDetail, pollNow, providerCatalog, repoRemove, repoSave, runAction, sessionGet,
+  sessionSend, stateChanged, stateGet, uiPrefsSave,
+} from "./shared/contracts";
+import { groupItems, needsAttention } from "./shared/inbox";
+import { SESSION_KEY } from "./server/agent";
+import { tick } from "./server/automation";
+import { reconcileCompletions } from "./server/completion";
+import { dispatch, doRunAction, markPermission, onTurnEnd, sendMessage, sessionsFor, type PaseoApi } from "./server/engine";
+import { writeEnabled } from "./server/gh";
+import { authStatus, currentIdentity, fetchDetail, listCollaborators, listLabels, listRepos, postComment, readBoard } from "./server/github";
+import { readState, screenState, subscribeState, updateSettings } from "./server/store";
 
 export default function contribute(server: PluginServerContext) {
-  // 一次性迁移：默认启用「全部仓库」监听（用户之后可手动删除）
-  void updateState((state) => {
-    if (!state.allReposSeeded) {
-      if (!state.repos.some((r) => r.repo === ALL_REPOS)) {
-        state.repos.unshift(repoSchema.parse({ repo: ALL_REPOS, enabled: true, pollMinutes: 5, prReview: { enabled: true }, issueHandle: { enabled: true } }));
-      }
-      state.allReposSeeded = true;
-    }
-  }).catch((error) => console.error("[paseo-github-workbench] 初始化默认监听失败:", error));
+  let host: PaseoApi | undefined;
 
-  // 定时轮询没有 handler 上下文，借用最近一次 RPC/hook 拿到的 paseo 会话
-  let paseoRef: PaseoApi | null = null;
-  const capture = (paseo: PaseoApi) => {
-    paseoRef = paseo;
-    return paseo;
-  };
-
-  server.handle(stateGet, async (_input, { paseo }) => {
-    capture(paseo);
-    return { state: await readState(), gh: await authStatus() };
-  });
-
-  server.handle(repoSave, async (input) => {
-    const repo = input.repo.trim();
-    if (repo !== "*" && !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("仓库格式应为 owner/name");
-    for (const [name, advanced] of [["PR 评审", input.prReview.agent.advanced], ["Issue 处理", input.issueHandle.agent.advanced]] as const) {
-      const text = advanced.trim();
-      if (!text) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        throw new Error(`${name}的 agent 高级配置不是合法 JSON`);
-      }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error(`${name}的 agent 高级配置必须是 JSON 对象`);
-    }
-    return {
-      state: await updateState((state) => {
-        const existing = state.repos.find((r) => r.repo === repo);
-        if (existing) Object.assign(existing, input, { repo });
-        else state.repos.push({ ...input, repo });
-      }),
+  server.handle(stateChanged, (_, { paseo, push }) => {
+    host = paseo;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = subscribeState(revision => {
+      clearTimeout(timer);
+      timer = setTimeout(() => void push({ revision }).catch(() => {}), 100);
+    });
+    return () => {
+      unsubscribe();
+      clearTimeout(timer);
     };
   });
 
-  server.handle(repoRemove, async ({ repo }) => ({
-    state: await updateState((state) => {
-      state.repos = state.repos.filter((r) => r.repo !== repo);
-    }),
-  }));
-
-  server.handle(runAction, async ({ runId, action }, { paseo }) => {
-    const message = await doRunAction(capture(paseo), runId, action);
-    return { state: await readState(), message };
+  server.handle(stateGet, async (_, { paseo }) => {
+    host = paseo;
+    const state = await readState();
+    const gh = await authStatus();
+    const identity = gh.ok ? { host: gh.host, viewer: gh.user.toLowerCase() } : undefined;
+    return { state: screenState(state, identity), gh, writeEnabled };
   });
 
-  server.handle(pollNow, async (_input, { paseo }) => ({
-    state: await readState(),
-    message: await tick(capture(paseo)),
-  }));
-
-  server.handle(boardList, async ({ kind, state }) => {
-    const auth = await authStatus();
-    if (!auth.ok) throw new Error(auth.message);
-    const kinds = kind === "all" ? (["pr", "issue"] as const) : ([kind] as const);
-    const items = (await Promise.all(kinds.map((k) => searchBoardCached(auth.user, k, state)))).flat();
-    items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return { items, user: auth.user };
-  });
-
-  server.handle(attentionBadge, async (_input, { paseo }) => {
-    capture(paseo);
-    try {
-      const auth = await authStatus();
-      if (!auth.ok) return { count: 0 };
-      const state = await readState();
-      const [prs, issues] = await Promise.all([
-        searchBoardCached(auth.user, "pr", "open", "owned"),
-        searchBoardCached(auth.user, "issue", "open", "owned"),
-      ]);
-      const hasRun = new Set(state.runs.map((r) => `${r.repo}#${r.number}:${r.kind}`));
-      const undispatched = [...prs, ...issues].filter((i) => !hasRun.has(`${i.repo}#${i.number}:${i.kind}`)).length;
-      const pendingRuns = state.runs.filter((r) => (r.status === "awaiting_merge" || r.status === "failed") && !r.dismissed).length;
-      return { count: undispatched + pendingRuns };
-    } catch {
-      return { count: 0 };
+  server.handle(boardList, async ({ kind, state, identity: expected }, { paseo }) => {
+    host = paseo;
+    const identity = await currentIdentity(expected);
+    const items = await readBoard(identity, kind, state, false);
+    if (kind === "all" && state === "all") {
+      void reconcileCompletions(paseo, identity, items).catch(() => console.warn("[github-workbench] COMPLETION_CHECK_FAILED"));
     }
+    return { items, user: identity.viewer, identity };
   });
 
-  server.handle(dispatchItem, async ({ repo, kind, number, prompt, agent }, { paseo }) => {
-    const message = await dispatch(capture(paseo), repo, kind, number, prompt, agent);
-    return { state: await readState(), message };
+  server.handle(attentionBadge, async (_, { paseo }) => {
+    host = paseo;
+    const identity = await currentIdentity();
+    const items = await readBoard(identity, "all", "all", false);
+    const state = await readState();
+    return { count: groupItems(items, state.runs, identity).filter(needsAttention).length };
   });
 
-  server.handle(itemDetail, async ({ repo, kind, number }) => {
-    const detail = await fetchDetail(repo, kind, number);
-    return { repo, kind, number, ...detail };
-  });
+  server.handle(itemDetail, async target => ({
+    ...target, ...await fetchDetail(target.repo, target.kind, target.number, target.identity),
+  }));
 
-  server.handle(itemComment, async ({ repo, kind, number, body }) => {
-    const text = body.trim();
-    if (!text) throw new Error("评论内容不能为空");
-    await postComment(repo, kind, number, text);
+  // Plugin-side GitHub writes stay disabled; the agent comments with its own gh CLI after approval in the session.
+  server.handle(itemComment, async ({ repo, kind, number, body, identity }) => {
+    if (!writeEnabled || repo.split("/")[0].toLowerCase() !== identity.viewer) throw new Error("WRITE_BLOCKED");
+    await currentIdentity(identity);
+    await postComment(repo, kind, number, body, identity);
     return { ok: true };
   });
 
-  server.handle(itemMerge, async ({ repo, number, method, auto }) => {
-    await mergePullRequest(repo, number, method, auto);
-    return { message: auto ? `已开启自动合并 ${repo}#${number}（等 checks 通过后合）` : `已合并 ${repo}#${number}` };
+  server.handle(dispatchItem, async (input, { paseo }) => {
+    host = paseo;
+    const run = await dispatch(paseo, input);
+    if (!run) throw new Error("DISPATCH_PENDING");
+    return { state: screenState(await readState(), input.identity), message: run.id };
   });
 
-  server.handle(uiPrefsSave, async (input) => {
-    await updateState((state) => {
-      state.ui = { ...state.ui, ...input };
-    });
+  server.handle(sessionGet, async target => ({ sessions: await sessionsFor(target) }));
+  server.handle(sessionSend, async (input, { paseo }) => {
+    host = paseo;
+    await sendMessage(paseo, input);
+    return { ok: true as const };
+  });
+  server.handle(runAction, async ({ runId, action, identity }, { paseo }) => {
+    host = paseo;
+    const outcome = await doRunAction(paseo, runId, action, identity);
+    return { state: screenState(await readState(), identity), message: outcome, outcome };
+  });
+
+  server.handle(pollNow, async ({ identity }, { paseo }) => {
+    host = paseo;
+    const message = await tick(paseo, true, identity);
+    return { state: screenState(await readState(), await currentIdentity(identity)), message };
+  });
+
+  server.handle(repoSave, async ({ identity, ...input }) => ({
+    state: screenState(await updateSettings(await currentIdentity(identity), state => {
+      const existing = state.repos.find(config => config.repo.toLowerCase() === input.repo.toLowerCase());
+      if (existing) Object.assign(existing, input);
+      else state.repos.push(input);
+    }), identity),
+  }));
+
+  server.handle(repoRemove, async ({ repo, identity }) => ({
+    state: screenState(await updateSettings(await currentIdentity(identity), state => {
+      state.repos = state.repos.filter(config => config.repo.toLowerCase() !== repo.toLowerCase());
+    }), identity),
+  }));
+
+  server.handle(uiPrefsSave, async ({ identity, ...input }) => {
+    await updateSettings(await currentIdentity(identity), state => { Object.assign(state.ui, input); });
     return { ok: true };
   });
 
-  server.handle(externalPrSave, async (input) => ({
-    state: await updateState((state) => {
-      state.externalPr = input;
-    }),
+  server.handle(externalPrSave, async ({ identity, ...input }) => ({
+    state: screenState(await updateSettings(await currentIdentity(identity), state => { state.externalPr = input; }), identity),
   }));
 
   server.handle(providerCatalog, async (_input, { paseo }) => {
@@ -155,23 +137,23 @@ export default function contribute(server: PluginServerContext) {
     return { providers };
   });
 
-  server.handle(ghReposList, async () => ({ repos: await listRepos() }));
-  server.handle(ghLabelsList, async ({ repo }) => ({ labels: await listLabels(repo) }));
-  server.handle(ghCollaboratorsList, async ({ repo }) => ({ users: await listCollaborators(repo) }));
+  server.handle(ghReposList, async ({ identity }) => ({ repos: await listRepos(await currentIdentity(identity)) }));
+  server.handle(ghLabelsList, async ({ repo, identity }) => ({ labels: await listLabels(repo, await currentIdentity(identity)) }));
+  server.handle(ghCollaboratorsList, async ({ repo, identity }) => ({ users: await listCollaborators(repo, await currentIdentity(identity)) }));
 
-  server.addHook("agent.turn.after", async (event, context) => {
-    await onTurnEnd(capture(context.paseo), event.agent.id, event.turnId, event.outcome);
+  server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
+    host = paseo;
+    if (agent.metadata[SESSION_KEY]) await onTurnEnd(paseo, agent.id, turnId, outcome);
+  });
+  server.addHook("agent.permission.before", async ({ agent, request }) => {
+    if (agent.metadata[SESSION_KEY]) await markPermission(agent.id, request.id, true);
+  });
+  server.addHook("agent.permission.after", async ({ agent, requestId }) => {
+    if (agent.metadata[SESSION_KEY]) await markPermission(agent.id, requestId, false);
   });
 
   const timer = setInterval(() => {
-    if (!paseoRef) return;
-    void tick(paseoRef).catch((error) => {
-      console.error("[paseo-github-workbench] 定时轮询失败:", error);
-    });
-  }, POLL_INTERVAL_MS);
-
-  console.log("[paseo-github-workbench] server ready");
-  return () => {
-    clearInterval(timer);
-  };
+    if (host) void tick(host).catch(() => console.warn("[github-workbench] POLL_FAILED"));
+  }, 30_000);
+  return () => clearInterval(timer);
 }

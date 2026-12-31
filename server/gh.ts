@@ -1,33 +1,61 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { repoName, type GitHubIdentity } from "../shared/contracts";
+export { repoName };
 
 const execFileAsync = promisify(execFile);
-const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
-function describeFailure(error: unknown): string {
-  if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") {
-    return "GitHub CLI (gh) 未安装或不在 daemon 的 PATH 中。";
+export const writeEnabled: boolean = false;
+
+export class WriteBlocked extends Error {
+  constructor(code: "IDENTITY_MISMATCH" | "WRITE_BLOCKED" = "IDENTITY_MISMATCH") {
+    super(code);
   }
-  const stderr =
-    typeof error === "object" && error !== null && "stderr" in error
-      ? String((error as { stderr: unknown }).stderr ?? "").trim()
-      : "";
-  if (stderr.includes("gh auth login") || stderr.toLowerCase().includes("authentication")) {
-    return "GitHub CLI 未认证，请在 daemon 机器上运行 `gh auth login`。";
-  }
-  if (stderr !== "") return stderr;
-  return error instanceof Error ? error.message : String(error);
 }
 
-export async function gh(args: readonly string[]): Promise<string> {
+export function ghHost(): string {
+  const host = (process.env.GH_HOST || "github.com").toLowerCase();
+  if (!/^[a-z0-9][a-z0-9.-]*(?::\d{1,5})?$/.test(host)) throw new WriteBlocked();
+  return host;
+}
+
+async function gh(args: readonly string[]): Promise<string> {
+  const env = Object.assign(Object.create(process.env) as NodeJS.ProcessEnv, {
+    GH_HOST: ghHost(), GH_PROMPT_DISABLED: "1", GH_DEBUG: undefined, DEBUG: undefined,
+  });
   try {
-    const { stdout } = await execFileAsync("gh", [...args], { maxBuffer: MAX_OUTPUT_BYTES });
+    const { stdout } = await execFileAsync("gh", [...args], { maxBuffer: 8 * 1024 * 1024, env });
     return stdout;
   } catch (error) {
-    throw new Error(describeFailure(error));
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      throw new Error("GitHub CLI (gh) 未安装或不在 daemon 的 PATH 中。");
+    }
+    throw new Error("GitHub CLI 请求失败，请检查登录状态、仓库和权限。");
   }
 }
 
-export async function ghJson<T>(args: readonly string[]): Promise<T> {
-  return JSON.parse(await gh(args)) as T;
+export function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("无法解析 GitHub 响应。");
+  }
+}
+
+export async function ghQuery(host: string, selection: string, variables: Record<string, string | number>) {
+  if (host !== ghHost()) throw new WriteBlocked();
+  const args = ["api", "graphql", "--hostname", host, "-f", `query=query ${selection}`];
+  for (const [key, value] of Object.entries(variables)) {
+    args.push(typeof value === "number" ? "-F" : "-f", `${key}=${value}`);
+  }
+  return parseJson(await gh(args));
+}
+
+export async function cloneRepo(repo: string, dest: string): Promise<string> {
+  if (!repoName.safeParse(repo).success || !dest || dest.startsWith("-")) throw new WriteBlocked();
+  return gh(["repo", "clone", `${ghHost()}/${repo}`, dest]);
+}
+
+export async function ghWrite(_identity: GitHubIdentity, _args: readonly string[]): Promise<string> {
+  throw new WriteBlocked("WRITE_BLOCKED");
 }

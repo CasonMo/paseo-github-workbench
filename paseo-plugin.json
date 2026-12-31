@@ -1,19 +1,27 @@
 {
   "id": "paseo-github-workbench",
   "name": "GitHub Workbench",
-  "description": "Automate GitHub PR review and issue handling in Paseo: a board covering your repos and PRs/issues you authored elsewhere, a sidebar pending badge, an editable pre-dispatch panel, follow-up comments in the original agent, language-adaptive write-back, worktree auto-archival, optional external-PR reply drafting, then merge or comment back.",
+  "description": "A complete GitHub workbench inside Paseo: triage pull requests and issues in one inbox, dispatch background agents in isolated worktrees, follow and chat with each agent's native session, and approve reviews, fixes, merges and replies, with optional per-repository automation.",
   "translations": {
     "zh-CN": {
       "name": "GitHub 工作台",
-      "description": "在 Paseo 中自动化 GitHub PR 评审与 Issue 处理：看板覆盖名下仓库与你在别人仓库提的 PR/issue，侧边栏未处理徽章，派发面板可编辑提示词与 agent 配置，新评论复用原 agent 跟进，回写语言自适应，worktree 自动归档，外部 PR 回复起草（可选），再合并或评论回写。"
+      "description": "Paseo 内的完整 GitHub 工作台：在收件箱统一处理 PR 和 Issue，在隔离工作区派发后台 Agent，在插件内实时跟进并与 Agent 会话、处理授权、确认评审、修复、合并与回复，可按仓库开启自动化。",
+      "media": [
+        "assets/screenshot-inbox-zh-CN.png",
+        "assets/screenshot-session-zh-CN.png",
+        "assets/screenshot-dispatch-zh-CN.png",
+        "assets/screenshot-automation-zh-CN.png"
+      ]
     }
   },
   "requirements": {
-    "paseo": ">=0.16.0"
+    "paseo": ">=0.22.4"
   },
   "icon": "assets/icon.png",
   "media": [
-    "assets/screenshot-board.png",
+    "assets/screenshot-inbox.png",
+    "assets/screenshot-session.png",
+    "assets/screenshot-dispatch.png",
     "assets/screenshot-automation.png"
   ]
 }

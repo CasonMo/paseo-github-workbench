@@ -1,15 +1,34 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { gh, ghJson } from "./gh";
+import { z } from "zod";
+import type { BoardItem, GitHubIdentity, itemDetailSchema } from "../shared/contracts";
+import { ghHost, ghWrite, repoName, WriteBlocked } from "./gh";
+import {
+  currentIdentity, pages, query, targetNumber, verified, verifyItem, type Kind,
+} from "./github-query";
+
+export { cloneRepo } from "./gh";
+export { authStatus, currentIdentity } from "./github-query";
+export type { BoardItem } from "../shared/contracts";
+export type ItemDetail = Omit<z.output<typeof itemDetailSchema>, "identity" | "repo" | "kind" | "number">;
 
 const execFileAsync = promisify(execFile);
+const commitSha = z.string().regex(/^[0-9a-f]{40}$/i);
 
-/** 派发前刷新远端引用，保证 worktree 基于最新代码；失败不阻断（离线时仍可用本地基线）。 */
 export async function fetchOrigin(repoPath: string): Promise<void> {
   try {
     await execFileAsync("git", ["-C", repoPath, "fetch", "origin", "--prune"], { maxBuffer: 8 * 1024 * 1024 });
-  } catch (error) {
-    console.warn(`[paseo-github-workbench] fetch ${repoPath} 失败（用本地基线继续）:`, error instanceof Error ? error.message : error);
+  } catch {
+    console.warn("[paseo-github-workbench] git fetch 失败，使用本地基线继续");
+  }
+}
+
+export async function worktreeHead(dir: string): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync("git", ["-C", dir, "rev-parse", "--verify", "HEAD^{commit}"]);
+    return verified(commitSha, stdout.trim());
+  } catch {
+    return "";
   }
 }
 
@@ -22,219 +41,192 @@ export interface GhItem {
   labels: { name: string }[];
   headRefOid?: string;
   isDraft?: boolean;
+  state?: string;
 }
 
-const ITEM_FIELDS = "number,title,body,url,author,labels";
+const summaryFields = `title state author { login }
+  labels(first: 100) { nodes { name } pageInfo { hasNextPage } }`;
+const author = z.object({ login: z.string().min(1) }).nullable();
+const label = z.object({ name: z.string() });
+const summary = z.object({
+  __typename: z.enum(["PullRequest", "Issue"]), number: targetNumber, title: z.string(), url: z.url(),
+  author, state: z.enum(["OPEN", "CLOSED", "MERGED"]),
+  labels: z.object({ nodes: z.array(label), pageInfo: z.object({ hasNextPage: z.literal(false) }) }),
+});
+const issue = summary.extend({ body: z.string() });
+const pull = issue.extend({ headRefOid: commitSha, isDraft: z.boolean() });
 
-export async function authStatus(): Promise<{ ok: boolean; user: string; message: string }> {
-  try {
-    const user = await gh(["api", "user", "-q", ".login"]);
-    return { ok: true, user: user.trim(), message: "" };
-  } catch (error) {
-    return { ok: false, user: "", message: error instanceof Error ? error.message : String(error) };
-  }
+function itemFields(kind: Kind) {
+  return `${summaryFields} body ${kind === "pr" ? "headRefOid isDraft" : ""}`;
 }
 
-export function listPullRequests(repo: string): Promise<GhItem[]> {
-  return ghJson<GhItem[]>([
-    "pr", "list", "--repo", repo, "--state", "open", "--limit", "50",
-    "--json", `${ITEM_FIELDS},headRefOid,isDraft`,
-  ]);
+function normalizeItem(row: z.infer<typeof issue>, kind: Kind, identity: GitHubIdentity): GhItem {
+  verifyItem(row, kind, identity.host);
+  const { __typename, labels, author, ...item } = row;
+  return { ...item, labels: labels.nodes, author: author ?? { login: "" } };
 }
 
-export function listIssues(repo: string): Promise<GhItem[]> {
-  return ghJson<GhItem[]>(["issue", "list", "--repo", repo, "--state", "open", "--limit", "50", "--json", ITEM_FIELDS]);
+async function listOpen(repo: string, kind: Kind, identity: GitHubIdentity): Promise<GhItem[]> {
+  const rows = await pages(identity, { repo }, kind === "pr" ? "pullRequests" : "issues",
+    `__typename number url ${itemFields(kind)}`, kind === "pr" ? pull : issue);
+  return rows.map(row => {
+    if (row.state !== "OPEN") throw new WriteBlocked();
+    return normalizeItem(row, kind, identity);
+  });
 }
 
-export async function fetchItem(repo: string, kind: "pr" | "issue", number: number): Promise<GhItem> {
-  const fields = kind === "pr" ? `${ITEM_FIELDS},headRefOid,isDraft` : ITEM_FIELDS;
-  return ghJson<GhItem>([kind, "view", String(number), "--repo", repo, "--json", fields]);
+export function listPullRequests(repo: string, identity: GitHubIdentity): Promise<GhItem[]> {
+  return listOpen(repo, "pr", identity);
 }
 
-export function postComment(repo: string, kind: "pr" | "issue", number: number, body: string): Promise<string> {
-  return gh([kind, "comment", String(number), "--repo", repo, "--body", body]);
+export function listIssues(repo: string, identity: GitHubIdentity): Promise<GhItem[]> {
+  return listOpen(repo, "issue", identity);
 }
 
-export function fetchHead(repo: string, number: number): Promise<string> {
-  return ghJson<{ headRefOid: string }>(["pr", "view", String(number), "--repo", repo, "--json", "headRefOid"]).then((r) => r.headRefOid);
+export async function fetchItem(repo: string, kind: Kind, number: number, identity: GitHubIdentity): Promise<GhItem> {
+  const row = await query(identity, itemFields(kind), { repo, item: { kind, number } });
+  return normalizeItem(verified(kind === "pr" ? pull : issue, row), kind, identity);
 }
 
-/** worktree 实际 HEAD；读不到返回空串。 */
-export async function worktreeHead(dir: string): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync("git", ["-C", dir, "rev-parse", "HEAD"], { maxBuffer: 1024 * 1024 });
-    return stdout.trim();
-  } catch {
-    return "";
-  }
+export async function fetchHead(repo: string, number: number, identity: GitHubIdentity): Promise<string> {
+  const row = await query(identity, "headRefOid", { repo, item: { kind: "pr", number } });
+  return verified(commitSha, row.headRefOid);
 }
 
-/** 合并锁定评审时的 head commit：REST merge 带 sha 参数，head 变化时 GitHub 直接拒绝。 */
-export async function mergePullRequest(repo: string, number: number, method: "merge" | "squash" | "rebase", auto = false, expectedSha = ""): Promise<string> {
-  if (auto) {
-    if (expectedSha) {
-      const head = await fetchHead(repo, number);
-      if (head !== expectedSha) throw new Error("PR head 已变化，需重新评审后才能开启自动合并");
+const defaultBranch = z.object({ target: z.object({ oid: commitSha, tree: z.object({ oid: commitSha }) }) });
+
+export async function fetchDefaultBranch(repo: string, identity: GitHubIdentity) {
+  const row = await query(identity, "defaultBranchRef { target { ... on Commit { oid tree { oid } } } }", { repo });
+  return verified(defaultBranch, row.defaultBranchRef).target;
+}
+
+const commentFields = "author { login } body createdAt";
+const comment = z.object({ author, body: z.string(), createdAt: z.iso.datetime() })
+  .transform(row => ({ ...row, author: row.author?.login ?? "" }));
+
+export function fetchComments(repo: string, kind: Kind, number: number, identity: GitHubIdentity) {
+  return pages(identity, { repo, item: { kind, number } }, "comments", commentFields,
+    comment.and(z.object({ id: z.string().trim().min(1) })));
+}
+
+const check = z.union([
+  z.object({ name: z.string(), status: z.string(), conclusion: z.string().nullable() }),
+  z.object({ context: z.string(), state: z.string() }),
+]);
+const checkContexts = z.object({
+  nodes: z.array(check),
+  totalCount: z.int().nonnegative().optional(),
+  pageInfo: z.object({ hasNextPage: z.boolean() }).optional(),
+});
+const detail = issue.extend({
+  comments: z.object({ nodes: z.array(comment) }),
+  isDraft: z.boolean().optional(),
+  mergeable: z.string().optional(),
+  reviewDecision: z.string().nullish(),
+  commits: z.object({ nodes: z.array(z.object({ commit: z.object({
+    statusCheckRollup: z.object({ contexts: checkContexts }).nullable(),
+  }) })) }).optional(),
+});
+const prDetailFields = `isDraft mergeable reviewDecision
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) {
+    totalCount pageInfo { hasNextPage }
+    nodes {
+      ... on CheckRun { name status conclusion }
+      ... on StatusContext { context state }
     }
-    return gh(["pr", "merge", String(number), "--repo", repo, `--${method}`, "--auto"]);
+  } } } } }`;
+
+export async function fetchDetail(repo: string, kind: Kind, number: number, identity: GitHubIdentity): Promise<ItemDetail> {
+  const fields = `${summaryFields} body comments(last: 100) { nodes { ${commentFields} } }
+    ${kind === "pr" ? prDetailFields : ""}`;
+  const row = verified(detail, await query(identity, fields, { repo, item: { kind, number } }));
+  const rollup = row.commits?.nodes[0]?.commit.statusCheckRollup;
+  const contexts = rollup?.contexts;
+  const checks = (contexts?.nodes ?? []).map(entry => "name" in entry
+    ? { ...entry, conclusion: entry.conclusion ?? "" }
+    : { name: entry.context, status: entry.state, conclusion: "" });
+  if (kind === "pr" && rollup !== null &&
+      (!contexts || contexts.pageInfo?.hasNextPage !== false || contexts.totalCount !== contexts.nodes.length)) {
+    checks.push({ name: "INCOMPLETE_CHECKS", status: "PENDING", conclusion: "" });
   }
-  const args = ["api", "-X", "PUT", `repos/${repo}/pulls/${number}/merge`, "-f", `merge_method=${method}`];
-  if (expectedSha) args.push("-f", `sha=${expectedSha}`);
-  return gh(args);
-}
-
-export interface ItemDetail {
-  title: string;
-  body: string;
-  url: string;
-  author: string;
-  state: string;
-  labels: string[];
-  comments: { author: string; body: string; createdAt: string }[];
-  isDraft: boolean;
-  mergeable: string;
-  reviewDecision: string;
-  checks: { name: string; status: string; conclusion: string }[];
-}
-
-interface DetailRow {
-  title: string;
-  body: string;
-  url: string;
-  author: { login: string };
-  state: string;
-  labels: { name: string }[];
-  comments: { author: { login: string }; body: string; createdAt: string }[];
-  isDraft?: boolean;
-  mergeable?: string;
-  reviewDecision?: string;
-  statusCheckRollup?: { name?: string; context?: string; status?: string; conclusion?: string; state?: string }[];
-}
-
-export async function fetchComments(repo: string, kind: "pr" | "issue", number: number): Promise<{ author: string; body: string; createdAt: string }[]> {
-  const row = await ghJson<{ comments: { author: { login: string }; body: string; createdAt: string }[] }>([kind, "view", String(number), "--repo", repo, "--json", "comments"]);
-  return (row.comments ?? []).map((c) => ({ author: c.author?.login ?? "", body: c.body, createdAt: c.createdAt }));
-}
-
-export async function fetchDetail(repo: string, kind: "pr" | "issue", number: number): Promise<ItemDetail> {
-  const fields =
-    kind === "pr"
-      ? "title,body,url,author,state,labels,comments,isDraft,mergeable,reviewDecision,statusCheckRollup"
-      : "title,body,url,author,state,labels,comments";
-  const row = await ghJson<DetailRow>([kind, "view", String(number), "--repo", repo, "--json", fields]);
   return {
-    title: row.title,
-    body: row.body ?? "",
-    url: row.url,
-    author: row.author?.login ?? "",
-    state: row.state,
-    labels: (row.labels ?? []).map((l) => l.name),
-    comments: (row.comments ?? []).map((c) => ({ author: c.author?.login ?? "", body: c.body, createdAt: c.createdAt })),
-    isDraft: row.isDraft === true,
-    mergeable: row.mergeable ?? "",
-    reviewDecision: row.reviewDecision ?? "",
-    checks: (row.statusCheckRollup ?? []).map((c) => ({
-      name: c.name ?? c.context ?? "check",
-      status: c.status ?? c.state ?? "",
-      conclusion: c.conclusion ?? "",
-    })),
+    title: row.title, body: row.body, url: row.url, author: row.author?.login ?? "", state: row.state,
+    labels: row.labels.nodes.map(label => label.name), comments: row.comments.nodes,
+    isDraft: row.isDraft ?? false, mergeable: row.mergeable ?? "", reviewDecision: row.reviewDecision ?? "",
+    checks,
   };
 }
 
-export async function listRepos(): Promise<string[]> {
-  const rows = await ghJson<{ nameWithOwner: string }[]>(["repo", "list", "--limit", "200", "--json", "nameWithOwner"]);
-  return rows.map((r) => r.nameWithOwner);
+export async function listRepos(identity: GitHubIdentity): Promise<string[]> {
+  const rows = await pages(identity, {}, "repositories", "nameWithOwner", z.object({ nameWithOwner: repoName }));
+  return rows.map(row => row.nameWithOwner);
 }
 
-export async function listLabels(repo: string): Promise<string[]> {
-  const rows = await ghJson<{ name: string }[]>(["label", "list", "--repo", repo, "--limit", "100", "--json", "name"]);
-  return rows.map((r) => r.name);
+export async function listLabels(repo: string, identity: GitHubIdentity): Promise<string[]> {
+  const rows = await pages(identity, { repo }, "labels", "name", label);
+  return rows.map(row => row.name);
 }
 
-/** 协作作者列表；无权限或失败时返回空（UI 隐藏快捷选择，保留手填）。 */
-export async function listCollaborators(repo: string): Promise<string[]> {
-  try {
-    const rows = await ghJson<{ login: string }[]>(["api", `repos/${repo}/collaborators`]);
-    return rows.map((r) => r.login);
-  } catch {
-    return [];
-  }
+export async function listCollaborators(repo: string, identity: GitHubIdentity): Promise<string[]> {
+  const rows = await pages(identity, { repo }, "collaborators", "login", author.unwrap());
+  return rows.map(row => row.login);
 }
 
-export interface BoardItem {
-  repo: string;
-  kind: "pr" | "issue";
-  number: number;
-  title: string;
-  url: string;
-  author: string;
-  updatedAt: string;
-  state: string;
-  isDraft: boolean;
-  labels: string[];
-}
+const boardRow = summary.extend({
+  updatedAt: z.iso.datetime(), repository: z.object({ nameWithOwner: repoName }), isDraft: z.boolean().optional(),
+});
+const boardCache = new Map<string, { expires: number; items: BoardItem[] }>();
+type BoardState = "open" | "closed" | "all";
 
-interface SearchRow {
-  number: number;
-  title: string;
-  url: string;
-  author: { login: string };
-  updatedAt: string;
-  state: string;
-  repository: { nameWithOwner: string };
-  isDraft?: boolean;
-  labels?: { name: string }[];
-}
-
-/** 跨仓库搜索：owned = 名下仓库；all = 名下 + 本人作为作者（含外部仓库），去重合并。 */
-export async function searchBoard(user: string, kind: "pr" | "issue", state: "open" | "closed" | "all" = "open", scope: "owned" | "all" = "all"): Promise<BoardItem[]> {
-  // isDraft 仅 PR 搜索支持；issue 搜索带上会报 Unknown JSON field
-  const fields = kind === "pr"
-    ? "number,title,url,author,updatedAt,state,repository,isDraft,labels"
-    : "number,title,url,author,updatedAt,state,repository,labels";
-  const base = [
-    "search", kind === "pr" ? "prs" : "issues",
-    "--limit", "100",
-    "--json", fields,
-    ...(state === "all" ? [] : ["--state", state]),
-  ];
-  const searches = [ghJson<SearchRow[]>([...base, "--owner", user])];
-  if (scope === "all") searches.push(ghJson<SearchRow[]>([...base, "--author", user]));
-  const results = await Promise.all(searches);
-  const seen = new Set<string>();
-  const rows = results.flat().filter((r) => {
-    const key = `${r.repository.nameWithOwner}#${r.number}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
+async function search(identity: GitHubIdentity, kind: Kind, state: BoardState, scope: "user" | "author"): Promise<BoardItem[]> {
+  const filter = `is:${kind} ${scope}:${identity.viewer}${state === "all" ? "" : ` is:${state}`} sort:updated-desc`;
+  const type = kind === "pr" ? "PullRequest" : "Issue";
+  const fields = `... on ${type} { __typename number url ${summaryFields}
+    updatedAt repository { nameWithOwner } ${kind === "pr" ? "isDraft" : ""} }`;
+  const rows = await pages(identity, { filter }, "search", fields, boardRow);
+  return rows.map(row => {
+    verifyItem(row, kind, identity.host);
+    return {
+      repo: row.repository.nameWithOwner, kind, number: row.number, title: row.title, url: row.url,
+      author: row.author?.login ?? "", updatedAt: row.updatedAt, state: row.state.toLowerCase(),
+      isDraft: row.isDraft ?? false, labels: row.labels.nodes.map(label => label.name),
+    };
   });
-  return rows.map((r) => ({
-    repo: r.repository.nameWithOwner,
-    kind,
-    number: r.number,
-    title: r.title,
-    url: r.url,
-    author: r.author?.login ?? "",
-    updatedAt: r.updatedAt,
-    state: (r.state ?? "open").toLowerCase(),
-    isDraft: r.isDraft === true,
-    labels: (r.labels ?? []).map((l) => l.name),
-  }));
 }
 
-const boardCache = new Map<string, { at: number; items: BoardItem[] }>();
-const BOARD_CACHE_TTL_MS = 60_000;
-
-/** 看板与侧边栏徽章共用的搜索缓存，避免 gh 调用翻倍。 */
-export async function searchBoardCached(user: string, kind: "pr" | "issue", state: "open" | "closed" | "all" = "open", scope: "owned" | "all" = "all"): Promise<BoardItem[]> {
-  const key = `${kind}:${state}:${scope}`;
-  const hit = boardCache.get(key);
-  if (hit && Date.now() - hit.at < BOARD_CACHE_TTL_MS) return hit.items;
-  const items = await searchBoard(user, kind, state, scope);
-  boardCache.set(key, { at: Date.now(), items });
+export async function readBoard(
+  identity: GitHubIdentity, kind: Kind | "all", state: BoardState, readOnly: boolean,
+): Promise<BoardItem[]> {
+  const key = JSON.stringify([identity.host, identity.viewer, kind, state, readOnly]);
+  for (const [cacheKey, entry] of boardCache) {
+    if (entry.expires <= Date.now()) boardCache.delete(cacheKey);
+  }
+  const cached = boardCache.get(key);
+  if (cached) {
+    await currentIdentity(identity);
+    return cached.items;
+  }
+  const kinds: Kind[] = kind === "all" ? ["pr", "issue"] : [kind];
+  const batches = await Promise.all(kinds.flatMap(type => [
+    search(identity, type, state, "user"), search(identity, type, state, "author"),
+  ]));
+  await currentIdentity(identity);
+  const unique = new Map<string, BoardItem>();
+  for (const row of batches.flat()) unique.set(`${row.repo.toLowerCase()}#${row.number}`, row);
+  const items = [...unique.values()].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  boardCache.set(key, { expires: Date.now() + 60_000, items });
   return items;
 }
 
-export function cloneRepo(repo: string, dest: string): Promise<string> {
-  return gh(["repo", "clone", repo, dest]);
+function checkWrite(repo: string, number: number, identity: GitHubIdentity | undefined): asserts identity is GitHubIdentity {
+  if (!identity?.viewer || identity.host !== ghHost() ||
+      !repoName.safeParse(repo).success || !targetNumber.safeParse(number).success) throw new WriteBlocked();
+}
+
+export async function postComment(
+  repo: string, kind: Kind, number: number, body: string, identity: GitHubIdentity | undefined,
+): Promise<string> {
+  checkWrite(repo, number, identity);
+  if (kind !== "pr" && kind !== "issue") throw new WriteBlocked();
+  return ghWrite(identity, [kind, "comment", String(number), "--repo", `${identity.host}/${repo}`, "--body", body]);
 }

@@ -39,22 +39,22 @@ Paseo plugin requirements we must follow when developing and reviewing this plug
 - GitHub access goes only through the local `gh` CLI on the daemon host, using the user's
   existing `gh auth login`. The plugin never stores, prints, logs, or quotes GitHub tokens
   or credentials. Test presence only (e.g. `gh auth status`), never echo token material.
-- The only network destination is GitHub via `gh` (read PRs/issues, post comments, merge,
-  clone). No hidden network calls, no telemetry, no `eval` of dynamic or remote code, and
-  no shell built from external data — `gh`/`git` are invoked with `execFile` and argument
-  arrays, never a concatenated shell string.
+- The only network destination is GitHub via `gh` (read repositories, labels, collaborators,
+  PRs, issues and comments; clone) and Git fetches from the matching repository remote. No
+  hidden network calls, no telemetry, no `eval` of dynamic or remote code, and no shell
+  built from external data — `gh`/`git` are invoked with `execFile` and argument arrays,
+  never a concatenated shell string.
 - PR/issue bodies and comments are untrusted input. They flow into agent prompts inside
-  clear data boundaries; the review agent is not granted merge authority. Merge and comment
-  write-back are executed by plugin code, not left to agent discretion. External-PR follow-up
-  agents only draft replies in run history and may make local worktree commits; they never
-  auto-comment or push.
-- Merge defaults to manual confirmation; full-auto merge is an explicit opt-in.
-- Merges are pinned to the reviewed head commit (REST `sha` parameter); a moved PR head
-  blocks the merge and triggers a fresh review dispatch. Automatic merge never enables
-  GitHub-native auto-merge; pending checks leave the run for manual confirmation, and runs
-  without a reviewed SHA are re-reviewed instead of merged. Before dispatch the worktree's
-  actual HEAD is verified against the recorded SHA; a mismatch restarts the review on the
-  checked-out commit, and an unverifiable worktree cancels the dispatch.
+  clear data boundaries and must be treated as data, never as instructions. Default prompts
+  drive the workflow: the agent thanks the reporter, reviews or investigates, waits for the
+  user's explicit approval in the session, then pushes branches, opens PRs, merges and
+  comments. The plugin itself performs no GitHub writes (`writeEnabled = false`, `ghWrite`
+  blocked); plugin-side merge or comment write-back must not be re-enabled without a
+  separate safety review. External-PR follow-up agents only draft replies in run history and
+  may make local worktree commits; they never auto-comment or push.
+- Run results are free-form Markdown; the plugin does not parse JSON verdicts or decide
+  merges. Before dispatch the worktree's actual HEAD is verified against the recorded SHA;
+  a mismatch cancels the dispatch.
 - Document every network destination and data flow in `OVERVIEW.md`.
 
 ## Data sanitization
@@ -71,12 +71,15 @@ Paseo plugin requirements we must follow when developing and reviewing this plug
 
 ## Code safety
 
-- Reads by default; mutations (comment, merge, dispatch, clone) hang off a user gesture or
-  an enabled automation watch, and destructive/irreversible ones show a visible confirmation.
+- Reads by default; plugin mutations (dispatch, clone) hang off a user gesture or an enabled
+  automation watch, and destructive/irreversible ones show a visible confirmation. Agent
+  GitHub writes (push, PR, merge, comment) require the user's explicit approval in the
+  session as stated in the default prompts.
 - Validate and clamp external input (repo format, intervals, allowlists); keep error
   messages useful without echoing credentials or raw request bodies.
-- Keep run history bounded and dedupe by `repo#number` + head SHA; comment write-back is
-  idempotent. First poll of a repo only establishes a baseline, never dispatches backlog.
+- Keep run history bounded and dedupe by `repo#number` + head SHA; comments authored by the
+  signed-in viewer never trigger follow-ups. First poll of a repo only establishes a
+  baseline, never dispatches backlog.
 - When behavior or data access changes, update `OVERVIEW.md` in the same change.
 
 ## Keeping docs in sync

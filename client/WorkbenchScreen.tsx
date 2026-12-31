@@ -1,177 +1,111 @@
-import { openExternalUrl, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { useToast } from "@getpaseo/plugin/client/ui";
+import { useRpc, useSubscription, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type ComponentRef } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
-import { pollNow, runAction, stateGet, uiPrefsSave, type RunRecord } from "../shared/contracts";
+import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
+import { Text, View } from "react-native";
+import { stateChanged, stateGet, uiPrefsSave } from "../shared/contracts";
+import { Account, hostKey, RECHECK_MS, type AccountData } from "./account";
 import { Board } from "./Board";
-import { useI18n, setLanguageMode, type LanguageMode } from "./i18n";
+import { errorText, setLanguageMode, useI18n } from "./i18n";
 import { RepoSettings } from "./RepoSettings";
 import { useKeyboardInset } from "./use-keyboard-inset";
-import { Avatar, Btn, Card, Chips, Empty, ErrorNote, IconBtn, Select, Tag, useUi, type Tone } from "./ui";
+import { Avatar, Chips, ErrorNote, IconBtn, LoadingRow, useUi } from "./ui";
 
-const STATE_KEY = ["paseo-github-workbench", "state"];
-
-const FILTERS = ["all", "running", "awaiting", "done", "failed"] as const;
-type Filter = (typeof FILTERS)[number];
-
-function matchFilter(run: RunRecord, filter: Filter): boolean {
-  switch (filter) {
-    case "all": return true;
-    case "running": return run.status === "running";
-    case "awaiting": return run.status === "awaiting_merge";
-    case "done": return run.status === "done";
-    case "failed": return run.status === "failed";
-  }
+export function WorkbenchScreen(props: PluginScreenProps) {
+  return <HostScreen key={props.host.id} {...props} />;
 }
 
-export function WorkbenchScreen({ theme, layout, navigation }: PluginScreenProps) {
-  const ui = useUi(theme, layout.compact);
+function HostScreen({ theme, layout, host }: PluginScreenProps) {
+  const [width, setWidth] = useState(0);
+  const ui = useUi(theme, layout.compact || width < 820);
   const { t } = useI18n();
-  const toast = useToast();
-  const queryClient = useQueryClient();
-  const [tab, setTab] = useState<"board" | "runs" | "repos">("board");
-  const [filter, setFilter] = useState<Filter>("all");
-  const [openRunId, setOpenRunId] = useState<string | null>(null);
+  const [tab, setTab] = useState<"board" | "automation">("board");
   const rootRef = useRef<ComponentRef<typeof View>>(null);
   const keyboardInset = useKeyboardInset(rootRef);
-
+  const client = useQueryClient();
   const getState = useRpc(stateGet);
-  const query = useQuery({ queryKey: STATE_KEY, queryFn: () => getState({}), refetchInterval: 4000 });
-  const savePrefs = useRpc(uiPrefsSave);
-
-  const language = query.data?.state.ui.language ?? "auto";
-  useEffect(() => {
-    setLanguageMode(language as LanguageMode);
-  }, [language]);
-
-  const statusMeta: Record<RunRecord["status"], { label: string; tone: Tone; icon: string }> = {
-    running: { label: t("runs.status.running"), tone: "accent", icon: "Loader" },
-    awaiting_merge: { label: t("runs.status.awaiting"), tone: "warning", icon: "GitMerge" },
-    done: { label: t("runs.status.done"), tone: "success", icon: "Check" },
-    failed: { label: t("runs.status.failed"), tone: "danger", icon: "AlertCircle" },
-  };
-
-  const doPoll = useRpc(pollNow);
-  const pollMutation = useMutation({
-    mutationFn: () => doPoll({}),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: STATE_KEY }),
+  const root = hostKey(host.id);
+  const query = useQuery({
+    queryKey: [...root, "state"], queryFn: () => getState({}),
+    refetchInterval: RECHECK_MS, refetchOnMount: "always", gcTime: 0, retry: false,
   });
-
-  const act = useRpc(runAction);
-  const actionMutation = useMutation({
-    mutationFn: (input: { runId: string; action: "merge" | "skip" | "retry" | "dismiss" }) => act(input),
-    onSuccess: (result, input) => {
-      const run = (query.data?.state.runs ?? []).find((r) => r.id === input.runId);
-      const target = run ? `${run.repo}#${run.number}` : "";
-      if (input.action === "merge") toast.show(t("runs.mergeOk", { target }));
-      else if (input.action === "skip") toast.show(t("runs.skipped"));
-      else if (input.action === "dismiss") toast.show(t("runs.dismissOk"));
-      else toast.show(t("runs.retried", { target }));
-      void queryClient.invalidateQueries({ queryKey: STATE_KEY });
-    },
-    onError: (e) => toast.show(e instanceof Error ? e.message : String(e)),
+  const data = query.isFetchedAfterMount && !query.isError ? query.data : undefined;
+  const gh = data?.gh;
+  const identity = gh?.ok && gh.host.trim() && gh.user.trim()
+    ? { host: gh.host.trim().toLowerCase(), viewer: gh.user.trim().toLowerCase() }
+    : null;
+  const subscription = useSubscription(stateChanged, {}, () => {
+    void client.invalidateQueries({ queryKey: [...root, "state"] });
+    if (identity) void client.invalidateQueries({ queryKey: [...root, "account", identity, "sessions"] });
   });
-
-  const state = query.data?.state;
-  const gh = query.data?.gh;
-  const runs = (state?.runs ?? []).filter((r) => matchFilter(r, filter)).slice().reverse();
-  const awaitingCount = (state?.runs ?? []).filter((r) => r.status === "awaiting_merge").length;
 
   return (
-    <View ref={rootRef} style={[{ flex: 1, backgroundColor: ui.c.canvas }, keyboardInset > 0 ? { marginBottom: keyboardInset } : null]}>
-      <ScrollView contentContainerStyle={{ padding: ui.compact ? 12 : 20, gap: 14, maxWidth: 920, width: "100%", alignSelf: "center" }}>
-        <View style={[ui.s.row, { justifyContent: "space-between", flexWrap: "wrap", gap: 8 }]}>
-          <View style={[ui.s.row, ui.s.gap8]}>
-            <View style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: ui.c.fill, alignItems: "center", justifyContent: "center" }}>
-              <Icon name="GitPullRequest" size={17} color={ui.c.accent} />
-            </View>
-            <Text style={ui.s.title}>{t("app.title")}</Text>
-          </View>
-          <View style={[ui.s.row, ui.s.gap8]}>
-            <View style={{ width: 120 }}>
-              <Select
-                ui={ui}
-                value={language}
-                onChange={(v) => { setLanguageMode(v as LanguageMode); void savePrefs({ language: v as LanguageMode }).catch(() => {}); }}
-                options={[{ value: "auto", label: t("lang.auto"), icon: "Languages" }, { value: "zh", label: t("lang.zh") }, { value: "en", label: t("lang.en") }]}
-                searchable={false}
-              />
-            </View>
-            {gh ? <Tag ui={ui} label={gh.ok ? gh.user : t("app.ghUnauth")} tone={gh.ok ? "success" : "danger"} icon={gh.ok ? "Check" : "AlertCircle"} /> : null}
-            <Btn ui={ui} label={t("app.pollNow")} icon="RefreshCw" busy={pollMutation.isPending} onPress={() => pollMutation.mutate()} />
-          </View>
+    <View ref={rootRef} onLayout={event => setWidth(event.nativeEvent.layout.width)}
+      style={[ui.s.grow, { backgroundColor: ui.c.canvas, marginBottom: keyboardInset }]}>
+      <View style={[ui.s.row, ui.s.gap8, { paddingHorizontal: ui.compact ? 8 : 16, paddingVertical: ui.compact ? 4 : 8, borderBottomColor: ui.c.border, borderBottomWidth: 1 }]}>
+        <View style={ui.s.grow}>
+          <Chips ui={ui} value={tab} variant="nav" onChange={setTab} options={[
+            { value: "board", label: t("tab.board"), icon: "Inbox" },
+            { value: "automation", label: t("tab.automation"), icon: "Zap" },
+          ]} />
         </View>
-        {gh && !gh.ok ? <ErrorNote ui={ui} message={gh.message} /> : null}
-
-        <Chips
-          ui={ui}
-          value={tab}
-          onChange={(v) => setTab(v as "board" | "runs" | "repos")}
-          options={[
-            { value: "board", label: t("tab.board"), icon: "LayoutGrid" },
-            { value: "runs", label: awaitingCount > 0 ? t("tab.runsAwaiting", { n: awaitingCount }) : t("tab.runs"), icon: "Activity" },
-            { value: "repos", label: t("tab.automation"), icon: "Zap" },
-          ]}
-        />
-
-        {query.isError ? <ErrorNote ui={ui} message={t("app.stateError")} onRetry={() => void query.refetch()} /> : null}
-
-        {tab === "board" ? (
-          <Board ui={ui} runs={state?.runs ?? []} repoConfigs={state?.repos ?? []} navigation={navigation} prefs={state?.ui} />
-        ) : tab === "repos" ? (
-          <RepoSettings ui={ui} state={state} />
-        ) : (
-          <View style={ui.s.gap12}>
-            <Chips ui={ui} value={filter} onChange={(v) => setFilter(v as Filter)} options={FILTERS.map((f) => ({ value: f, label: t(`runs.filter.${f}` as const) }))} />
-            {runs.length === 0 ? (
-              <Empty ui={ui} icon="Activity" title={t("runs.emptyTitle")} description={t("runs.emptyDesc")} />
-            ) : null}
-            {runs.map((run) => {
-              const meta = statusMeta[run.status];
-              const open = openRunId === run.id;
-              return (
-                <Card key={run.id} ui={ui} padded={false}>
-                  <Pressable accessibilityRole="button" onPress={() => setOpenRunId(open ? null : run.id)} style={({ pressed }) => [{ padding: ui.compact ? 12 : 16, gap: 8 }, pressed && ui.s.pressed]}>
-                    <View style={[ui.s.row, ui.s.gap8, { flexWrap: "wrap" }]}>
-                      <Avatar ui={ui} name={run.author} size={22} />
-                      <Text style={[ui.s.h3, { flexShrink: 1 }]} numberOfLines={1}>{run.repo}#{run.number}</Text>
-                      <Tag ui={ui} label={meta.label} tone={meta.tone} icon={meta.icon} />
-                      {run.merged ? <Tag ui={ui} label={t("runs.merged")} tone="success" icon="GitMerge" /> : null}
-                      {run.commentPosted ? <Tag ui={ui} label={t("runs.commented")} tone="muted" icon="MessageSquare" /> : null}
-                      {run.dismissed ? <Tag ui={ui} label={t("runs.dismissed")} tone="muted" icon="EyeOff" /> : null}
-                      <View style={ui.s.grow} />
-                      <Icon name={open ? "ChevronDown" : "ChevronRight"} size={15} color={ui.c.faint} />
-                    </View>
-                    <Text style={ui.s.muted} numberOfLines={open ? undefined : 1}>{run.title}</Text>
-                  </Pressable>
-                  {open ? (
-                    <View style={{ paddingHorizontal: ui.compact ? 12 : 16, paddingBottom: 12, gap: 8 }}>
-                      {run.verdict ? <Text style={ui.s.body}>{t("runs.verdict", { v: run.verdict })}</Text> : null}
-                      {run.summary ? <Text style={ui.s.body}>{run.summary}</Text> : null}
-                      {run.error ? <ErrorNote ui={ui} message={run.error} /> : null}
-                      <Text style={ui.s.tiny}>{run.author} · {new Date(run.createdAt).toLocaleString()}</Text>
-                    </View>
-                  ) : null}
-                  <View style={[ui.s.row, ui.s.gap6, { paddingHorizontal: ui.compact ? 12 : 16, paddingBottom: 12, flexWrap: "wrap" }]}>
-                    {run.status === "awaiting_merge" ? (
-                      <>
-                        <Btn ui={ui} label={t("runs.approveMerge")} icon="GitMerge" tone="primary" busy={actionMutation.isPending} onPress={() => actionMutation.mutate({ runId: run.id, action: "merge" })} />
-                        <Btn ui={ui} label={t("common.skip")} onPress={() => actionMutation.mutate({ runId: run.id, action: "skip" })} />
-                      </>
-                    ) : null}
-                    {run.status === "failed" ? <Btn ui={ui} label={t("common.retry")} icon="RefreshCw" busy={actionMutation.isPending} onPress={() => actionMutation.mutate({ runId: run.id, action: "retry" })} /> : null}
-                    {run.status === "failed" && !run.dismissed ? <Btn ui={ui} label={t("runs.dismiss")} icon="EyeOff" onPress={() => actionMutation.mutate({ runId: run.id, action: "dismiss" })} /> : null}
-                    {run.agentId && navigation?.openAgent ? <Btn ui={ui} label={t("common.openAgent")} icon="Bot" onPress={() => navigation.openAgent({ agentId: run.agentId })} /> : null}
-                    <IconBtn ui={ui} icon="ExternalLink" label={t("common.openGitHub")} onPress={() => void openExternalUrl(run.url)} />
-                  </View>
-                </Card>
-              );
-            })}
+        {identity && !data?.writeEnabled ? (
+          <View style={[ui.s.row, ui.s.gap4, { flexShrink: 1, maxWidth: ui.compact ? "44%" : "46%", paddingHorizontal: 8, paddingVertical: 4, borderRadius: 7, backgroundColor: ui.c.badge.warning }]}
+            accessible accessibilityLabel={t("app.writeBlocked")}>
+            <Icon name="Lock" size={12} color={ui.c.warning} />
+            <Text numberOfLines={1} style={[ui.s.tiny, { flexShrink: 1, color: ui.c.warning }]}>{t("app.readOnly")}</Text>
           </View>
+        ) : null}
+        {!ui.compact && identity ? (
+          <View style={[ui.s.row, ui.s.gap8, { maxWidth: "28%", paddingLeft: 12, marginLeft: 4, borderLeftWidth: 1, borderColor: ui.c.border }]}>
+            <Avatar ui={ui} name={identity.viewer} size={22} />
+            <Text numberOfLines={1} style={[ui.s.muted, { flexShrink: 1 }]}>{identity.viewer} · {identity.host}</Text>
+          </View>
+        ) : null}
+        <IconBtn ui={ui} icon="RefreshCw" label={t("common.refresh")} busy={query.isFetching}
+          onPress={() => void client.invalidateQueries({ queryKey: root })} />
+      </View>
+      {query.isError ? <View style={{ padding: ui.compact ? 12 : 16 }}><ErrorNote ui={ui} message={errorText(query.error, "app.stateError")} onRetry={() => void query.refetch()} /></View>
+        : !data ? <LoadingRow ui={ui} />
+        : !identity ? <View style={{ padding: ui.compact ? 12 : 16 }}><ErrorNote ui={ui} message={errorText(gh?.message, "app.ghUnauth")} onRetry={() => void query.refetch()} /></View>
+        : (
+          <AccountProvider key={JSON.stringify(identity)} value={{ hostId: host.id, identity, state: data.state, writeEnabled: data.writeEnabled }}>
+            {subscription.status === "closed" || subscription.status === "error" ? (
+              <View style={[ui.s.row, ui.s.gap8, { paddingHorizontal: ui.compact ? 12 : 16, paddingVertical: 7, backgroundColor: ui.c.badge.warning }]}>
+                <Icon name="Info" size={13} color={ui.c.warning} />
+                <Text style={[ui.s.tiny, { flex: 1, color: ui.c.warning }]}>{t("app.offline")}</Text>
+              </View>
+            ) : null}
+            <View style={[ui.s.grow, tab !== "board" && { display: "none" }]}>
+              <Board ui={ui} active={tab === "board"} />
+            </View>
+            {tab === "automation" ? <RepoSettings ui={ui} /> : null}
+          </AccountProvider>
         )}
-      </ScrollView>
     </View>
+  );
+}
+
+function AccountProvider({ value, children }: { value: AccountData; children: ReactNode }) {
+  const [prefs, setPrefs] = useState(value.state.ui);
+  const prefsRef = useRef(prefs);
+  const toast = useToast();
+  const save = useRpc(uiPrefsSave);
+  const mutation = useMutation({
+    scope: { id: JSON.stringify([...hostKey(value.hostId), "preferences"]) },
+    mutationFn: save,
+    onError: error => toast.error(errorText(error, "board.saveError")),
+  });
+  useEffect(() => setLanguageMode(prefs.language), [prefs.language]);
+  const savePrefs = (patch: Partial<typeof prefs>) => {
+    const next = { ...prefsRef.current, ...patch };
+    prefsRef.current = next;
+    setPrefs(next);
+    mutation.mutate({ ...next, identity: value.identity });
+  };
+  return (
+    <Account.Provider value={{ ...value, state: { ...value.state, ui: prefs }, savePrefs }}>
+      {children}
+    </Account.Provider>
   );
 }
